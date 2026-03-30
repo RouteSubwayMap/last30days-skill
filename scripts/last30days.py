@@ -38,7 +38,7 @@ _child_pids: set = set()
 _child_pids_lock = threading.Lock()
 
 TIMEOUT_PROFILES = {
-    "quick":   {"global": 90,  "future": 30, "reddit_future": 60,  "youtube_future": 60,  "tiktok_future": 90,   "instagram_future": 90,   "hackernews_future": 30,  "bluesky_future": 30,  "truthsocial_future": 30,  "polymarket_future": 15,  "http": 15, "enrich_per": 8,  "enrich_total": 30, "enrich_max_items": 10},
+    "quick":   {"global": 150, "future": 30, "reddit_future": 60,  "youtube_future": 60,  "tiktok_future": 90,   "instagram_future": 90,   "hackernews_future": 30,  "bluesky_future": 30,  "truthsocial_future": 30,  "polymarket_future": 15,  "http": 15, "enrich_per": 8,  "enrich_total": 30, "enrich_max_items": 10},
     "default": {"global": 180, "future": 60, "reddit_future": 90,  "youtube_future": 90,  "tiktok_future": 120,  "instagram_future": 120,  "hackernews_future": 60,  "bluesky_future": 60,  "truthsocial_future": 60,  "polymarket_future": 30,  "http": 30, "enrich_per": 15, "enrich_total": 45, "enrich_max_items": 15},
     "deep":    {"global": 300, "future": 90, "reddit_future": 120, "youtube_future": 120, "tiktok_future": 150,  "instagram_future": 150,  "hackernews_future": 90,  "bluesky_future": 90,  "truthsocial_future": 90,  "polymarket_future": 45,  "http": 30, "enrich_per": 15, "enrich_total": 60, "enrich_max_items": 25},
 }
@@ -141,6 +141,7 @@ from lib import (
     dedupe,
     hackernews,
     xiaohongshu_api,
+    minimax_reddit,
     polymarket,
     entity_extract,
     env,
@@ -224,7 +225,32 @@ def _search_reddit(
             used_scrapecreators = False
             # Fall through to Tier 2 (public JSON)
 
-    # === Tier 2: Public Reddit JSON (free, always available) ===
+    # === Tier 2: MiniMax Chat Completions API (if key exists) ===
+    if not mock and config.get("MINIMAX_API_KEY"):
+        try:
+            sys.stderr.write("[Reddit] Using MiniMax Chat Completions API\n")
+            sys.stderr.flush()
+            reddit_items = minimax_reddit.search_reddit_with_fallback(
+                config["MINIMAX_API_KEY"],
+                config.get("MINIMAX_API_BASE", "https://api.minimax.chat/v1"),
+                selected_models.get("minimax", "MiniMax-M2.7"),
+                topic,
+                from_date,
+                to_date,
+                depth=depth,
+            )
+            if reddit_items:
+                raw_response = {"source": "minimax", "items": reddit_items}
+                sys.stderr.write(f"[Reddit] MiniMax returned {len(reddit_items)} results\n")
+                sys.stderr.flush()
+                return reddit_items, raw_response, None, False
+            sys.stderr.write("[Reddit] MiniMax returned 0 results, trying public JSON\n")
+            sys.stderr.flush()
+        except Exception as e:
+            sys.stderr.write(f"[Reddit] MiniMax failed: {e}\n")
+            sys.stderr.flush()
+
+    # === Tier 3: Public Reddit JSON (free, always available) ===
     if not mock:
         try:
             sys.stderr.write("[Reddit] Trying public Reddit JSON\n")
@@ -237,15 +263,15 @@ def _search_reddit(
                 sys.stderr.write(f"[Reddit] Public JSON returned {len(reddit_items)} results\n")
                 sys.stderr.flush()
                 return reddit_items, raw_response, None, False
-            # Empty results — fall through to Tier 3
+            # Empty results — fall through to Tier 4
             sys.stderr.write("[Reddit] Public JSON returned 0 results, trying OpenAI\n")
             sys.stderr.flush()
         except Exception as e:
             sys.stderr.write(f"[Reddit] Public JSON failed: {e}\n")
             sys.stderr.flush()
-            # Fall through to Tier 3
+            # Fall through to Tier 4
 
-    # === Tier 3: OpenAI Responses API (legacy fallback) ===
+    # === Tier 4: OpenAI Responses API (legacy fallback) ===
     if not mock and config.get("OPENAI_API_KEY"):
         try:
             sys.stderr.write("[Reddit] Falling back to OpenAI Responses API\n")
@@ -627,9 +653,23 @@ def _search_web(
     raw_results = []
 
     try:
+        # Append Pinterest for home decor / interior design / fashion topics (Exa indexes Pinterest well)
         if backend == "exa":
+            pinterest_topics = [
+                "home decor", "interior design", "interior decorating", "home design",
+                "room decor", "house decor", "home furnishing", "living room", "bedroom decor",
+                "kitchen decor", "bathroom decor", "outdoor decor", "garden design",
+                "fashion", "outfit", "clothing", "style", "accessories", "beauty",
+                "diy", "craft", "handmade", "art", "wall art", "paint",
+            ]
+            topic_lower = topic.lower()
+            if any(t in topic_lower for t in pinterest_topics):
+                search_topic = f"{topic} site:pinterest.com"
+            else:
+                search_topic = topic
+
             raw_results = exa_search.search_web(
-                topic, from_date, to_date, config["EXA_API_KEY"], depth=depth,
+                search_topic, from_date, to_date, config["EXA_API_KEY"], depth=depth,
             )
         elif backend == "parallel":
             raw_results = parallel_search.search_web(
@@ -1341,8 +1381,11 @@ def run_research(
         else:
             # Parallel enrichment with bounded concurrency and total timeout
             # Uses short HTTP timeout (10s) and 1 retry to fail fast on 429
+            # Circuit breaker: skip enrichment after 3 consecutive HTTP errors (treats 500s as service-down)
             completed_count = 0
             rate_limited = False
+            consecutive_errors = 0
+            circuit_broken = False
             with ThreadPoolExecutor(max_workers=5) as enrich_pool:
                 futures = {
                     enrich_pool.submit(reddit_enrich.enrich_reddit_item, item): i
@@ -1356,6 +1399,7 @@ def run_research(
                             progress.update_reddit_enrich(completed_count, len(items_to_enrich))
                         try:
                             reddit_items[idx] = future.result(timeout=timeouts["enrich_per"])
+                            consecutive_errors = 0  # Reset on success
                         except reddit_enrich.RedditRateLimitError:
                             rate_limited = True
                             if progress:
@@ -1365,8 +1409,21 @@ def run_research(
                             # Cancel remaining futures and bail
                             for f in futures:
                                 f.cancel()
+                            circuit_broken = True
                             break
                         except Exception as e:
+                            err_str = str(e)
+                            if "500" in err_str or "Internal Server Error" in err_str:
+                                consecutive_errors += 1
+                                if progress:
+                                    progress.show_error(
+                                        f"Reddit 500 error — {consecutive_errors}/3, skipping remaining enrichment"
+                                    )
+                                if consecutive_errors >= 3:
+                                    for f in futures:
+                                        f.cancel()
+                                    circuit_broken = True
+                                    break
                             if progress:
                                 progress.show_error(
                                     f"Enrich failed for {items_to_enrich[idx].get('url', 'unknown')}: {e}"
