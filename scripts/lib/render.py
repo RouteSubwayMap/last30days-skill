@@ -252,9 +252,10 @@ def render_context(report: schema.Report, cluster_limit: int = 6) -> str:
 def render_brief(report: schema.Report, cluster_limit: int = 8) -> str:
     """Production brief for downstream pipelines (video, scripting, structured synthesis).
 
-    Reshapes ranked pipeline output into four sections that scripting pipelines
+    Reshapes ranked pipeline output into five sections that scripting pipelines
     can consume directly: Ranked Storylines, Narrative Hooks, Topic Tensions,
-    and Audience Questions. Sections are omitted when there is no matching data.
+    Audience Questions, and Source Clusters. Sections 2–4 are omitted when there
+    is no matching data; Sections 1 and 5 always appear.
     """
     non_empty = [s for s, items in sorted(report.items_by_source.items()) if items]
     lines = [
@@ -747,6 +748,8 @@ def _render_best_takes(candidates, limit=5, threshold=70.0):
     return lines
 
 
+# Includes auxiliary verbs (is/are/can/etc.) for yes/no question detection.
+# Trade-off: higher recall at the cost of false positives on headline-style titles.
 _QUESTION_WORDS: frozenset[str] = frozenset({
     "what", "why", "how", "when", "where", "who", "which",
     "is", "are", "can", "does", "will", "should", "would", "could",
