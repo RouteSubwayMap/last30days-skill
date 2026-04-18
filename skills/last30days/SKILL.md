@@ -108,6 +108,7 @@ Important report fields:
 - Prefer default mode when the user wants a balanced answer.
 - Prefer `--deep` only when the user explicitly wants maximum recall or the topic is complex enough to justify extra latency.
 - Prefer `--emit=json` when downstream code or evaluation will consume the result.
+- Prefer `--emit=brief` when the output feeds a downstream production pipeline (video scripting, briefing systems, structured synthesis). Produces ranked storylines, narrative hooks, topic tensions, audience questions, and source clusters — no extra LLM calls.
 - Use `--search=` only when the user explicitly wants source restrictions.
 
 ## X handle resolution
