@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "{ cd \"${CLAUDE_PLUGIN_ROOT:-}\" 2>/dev/null || cd \"${extensionPath}\" 2>/dev/null; } && bash hooks/scripts/check-config.sh"
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT:-${extensionPath:-.}}/hooks/scripts/check-config.sh\""
           }
         ]
       }
